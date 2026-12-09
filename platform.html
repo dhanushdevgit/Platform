@@ -6,6 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#111111">
 <title>Platform — Identity-first communication</title>
+<meta name="application-version" content="runtime-fix-2">
 <meta name="platform-build" content="relay-frame-fix-2026-12-09">
 <style>
 :root{color-scheme:dark;--bg:#0d0d0e;--surface:#151516;--surface-2:#1b1b1d;--surface-3:#222225;--surface-4:#2a2a2d;--line:#2b2b2e;--line-strong:#3b3b3f;--text:#f2f2f3;--muted:#a0a0a5;--soft:#77777d;--inverse:#111;--shadow:0 18px 60px #0008;--radius:18px;--radius-sm:12px;--good:#c9c9cc;--danger:#b8b8bc;--focus:#e5e5e7}
@@ -233,7 +234,12 @@ function startPresenceHeartbeat(){if(state.presenceTimer||!state.sk)return;state
 async function startNetwork(){if(!state.relays?.length)state.relays=[...DEFAULT_RELAYS];setupRelays();const deadline=Date.now()+6500;while(Date.now()<deadline&&![...state.pool.sockets.values()].some(r=>r.status==='connected'))await sleep(180);if([...state.pool.sockets.values()].some(r=>r.status==='connected')){await ensureIdentityPublished(true).catch(e=>toast('Profile publish issue',e.message,'info'));startPresenceHeartbeat()}else toast('Relays unavailable','Your identity is saved locally. Reconnect from Settings to publish and communicate.','info');}
 function updateNetworkUI(){const list=state.relays.map(url=>state.pool?.sockets.get(url)).filter(Boolean);const active=list.filter(r=>r.status==='connected').length;$('#networkPill').innerHTML=`<i class="dot ${active?'on':''}"></i><span id="networkText">${active?active+' relay'+(active===1?'':'s')+' connected':'Connecting relays'}</span>`;$('#statRelays').textContent=active;$('#homeRelayStatus').textContent=`${active} of ${state.relays.length} configured relays connected`;$('#relaySummary').textContent=active?`${active} online`:'Offline';renderRelayList()}
 
-function conversationKey(sk,pub){return nip44.v2.utils.getConversationKey(bytesToHex(sk),pub)}
+function conversationKey(sk,pub){
+ // nostr-tools NIP-44 expects the raw 32-byte private key, not its hex string.
+ if(!(sk instanceof Uint8Array)||sk.length!==32)throw new TypeError('NIP-44 requires the account private key as a 32-byte Uint8Array.');
+ if(typeof pub!=='string'||!/^[0-9a-f]{64}$/i.test(pub))throw new TypeError('NIP-44 requires the recipient public key as 64-character hexadecimal.');
+ return nip44.v2.utils.getConversationKey(sk,pub.toLowerCase());
+}
 function encryptJson(obj,sk,pub){return nip44.v2.encrypt(JSON.stringify(obj),conversationKey(sk,pub))}
 function decryptJson(content,sk,pub){return JSON.parse(nip44.v2.decrypt(content,conversationKey(sk,pub)))}
 function createRumor(template,sk){const r={created_at:now(),content:'',tags:[],...template,pubkey:getPublicKey(sk)};r.id=getEventHash(r);return r}
@@ -346,8 +352,62 @@ async function startCall(contact,mode='video'){if(!state.pool||![...state.pool.s
 function showIncoming(){const x=state.incoming;$('#incomingName').textContent=x.contact.name;$('#incomingHandle').textContent='@'+(x.contact.handle||shortKey(x.from));$('#incomingAvatar').textContent=initials(x.contact.name);$('#incomingKind').textContent=x.group?'GROUP':' '+(x.sig.mode||'video').toUpperCase();$('#incomingCall').classList.remove('hidden');}
 async function declineIncoming(){const x=state.incoming;if(x)await sendSignal(x.from,{type:'reject'},x.roomId).catch(()=>{});state.incoming=null;$('#incomingCall').classList.add('hidden')}
 async function acceptIncoming(){const x=state.incoming;if(!x)return;$('#incomingCall').classList.add('hidden');state.incoming=null;try{if(x.group){await acceptGroupInvite(x);return}const stream=await getCallMedia(x.sig.mode||'video');const peer=createPeer(x.contact,stream,x.roomId,false),pc=peer.pc;attachDataChannel(pc);state.activeCall={roomId:x.roomId,mode:x.sig.mode,role:'callee',contact:x.contact,peer,stream,group:false,started:Date.now()};await pc.setRemoteDescription(x.sig.offer);const ans=await pc.createAnswer();await pc.setLocalDescription(ans);await waitIce(pc);await sendSignal(x.from,{type:'answer',answer:pc.localDescription},x.roomId);$('#callTitle').textContent=`${x.contact.name}`;$('#callSubtitle').textContent='Connecting…';openCallOverlay();renderCallTiles();startCallTimer()}catch(e){toast('Could not answer call',e.message,'x');sendSignal(x.from,{type:'reject'},x.roomId).catch(()=>{});state.incoming=null;finishCall(false)}}
-function openCallOverlay(){$('#callOverlay').classList.remove('hidden');$('#localVideo').srcObject=state.activeCall?.stream||null;$('#localVideo').style.display=state.activeCall?.mode==='audio'?'none':'block';$('#localAvatar').style.display=state.activeCall?.mode==='audio'?'grid':'none'}
-function renderCallTiles(){const c=state.activeCall;if(!c)return;$('#callGrid').innerHTML='';const addTile=(label,stream,local=false)=>{const tile=document.createElement('div');tile.className='video-tile';if(!stream||(!stream.getVideoTracks().length)){const avatar=document.createElement('div');avatar.className='tile-avatar';avatar.textContent=initials(label);tile.append(avatar)}const video=document.createElement('video');video.autoplay=true;video.playsInline=true;video.muted=local;video.srcObject=stream||null;if(stream?.getVideoTracks().length){tile.append(video);video.play().catch(()=>{})}const tag=document.createElement('div');tag.className='tile-label';tag.textContent=local?'You':label;tile.append(tag);$('#callGrid').append(tile)};addTile('You',c.stream,true);if(c.group){if(c.role==='host'){for(const [pk,stream] of c.remoteStreams){const p=c.peers.get(pk);addTile(p?.contact.name||shortKey(pk),stream)}}else if(c.peer?.streams?.size){for(const stream of c.peer.streams.values())addTile('Room participant',stream)}else if(c.peer?.stream)addTile(c.contact.name,c.peer.stream);else addTile(c.contact.name,null)}else addTile(c.contact.name,c.peer?.stream)}
+function openCallOverlay(){
+ const overlay=$('#callOverlay');
+ if(!overlay)throw new Error('The call interface is missing from this page. Reload Platform and try again.');
+ // renderCallTiles owns the video elements. Do not refer to elements that a
+ // previous render may have replaced while rebuilding the participant grid.
+ overlay.classList.remove('hidden');
+}
+function renderCallTiles(){
+ const c=state.activeCall;
+ if(!c)return;
+ const grid=$('#callGrid');
+ if(!grid){toast('Call display unavailable','The video area could not be found. Reload Platform before starting another call.','x');return}
+ grid.replaceChildren();
+ let remoteVideoIndex=0;
+ const addTile=(label,stream,local=false)=>{
+  const tile=document.createElement('div');
+  tile.className='video-tile';
+  const videoTracks=stream&&typeof stream.getVideoTracks==='function'?stream.getVideoTracks():[];
+  const hasVideo=videoTracks.length>0;
+  if(!hasVideo){
+   const avatar=document.createElement('div');
+   avatar.className='tile-avatar';
+   avatar.textContent=initials(label);
+   tile.append(avatar);
+  }else{
+   const video=document.createElement('video');
+   video.autoplay=true;
+   video.playsInline=true;
+   video.setAttribute('playsinline','');
+   video.muted=local;
+   video.srcObject=stream;
+   video.id=local?'localVideo':(!c.group&&remoteVideoIndex===0?'remoteVideo':`remoteVideo${++remoteVideoIndex}`);
+   tile.append(video);
+   video.play().catch(()=>{});
+  }
+  const tag=document.createElement('div');
+  tag.className='tile-label';
+  tag.textContent=local?'You':label;
+  tile.append(tag);
+  grid.append(tile);
+ };
+ addTile('You',c.stream,true);
+ if(c.group){
+  if(c.role==='host'){
+   for(const [pk,stream] of c.remoteStreams){const p=c.peers.get(pk);addTile(p?.contact.name||shortKey(pk),stream)}
+  }else if(c.peer?.streams?.size){
+   for(const stream of c.peer.streams.values())addTile('Room participant',stream);
+  }else if(c.peer?.stream){
+   addTile(c.contact.name,c.peer.stream);
+  }else{
+   addTile(c.contact.name,null);
+  }
+ }else{
+  addTile(c.contact.name,c.peer?.stream);
+ }
+}
 function updateCallSubtitle(){const c=state.activeCall;if(!c)return;if(c.group){const n=c.role==='host'?c.peers.size+1:2;$('#callSubtitle').textContent=`Group room · ${n} participants`}else{$('#callSubtitle').textContent=c.peer.pc.connectionState==='connected'?'Connected · peer-to-peer':`Connection: ${c.peer.pc.connectionState}`}}
 function startCallTimer(){clearInterval(state.callTimer);state.callStart=Date.now();state.callTimer=setInterval(()=>{const s=Math.floor((Date.now()-state.callStart)/1000);$('#callTimer').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')},1000)}
 async function finishCall(send=true){const c=state.activeCall;if(!c){$('#callOverlay').classList.add('hidden');return}if(send){if(c.group&&c.role==='host'){for(const [pk] of c.peers)sendSignal(pk,{type:'room-end'},c.roomId).catch(()=>{})}else sendSignal(c.contact.pubkey,{type:c.group?'leave':'hangup'},c.roomId).catch(()=>{})}try{if(c.group&&c.role==='host'){for(const p of c.peers.values())p.pc.close()}else c.peer?.pc?.close();c.stream?.getTracks().forEach(t=>t.stop())}catch{}clearInterval(state.callTimer);const record={id:uuid(),peer:c.group?`${c.peers.size} participants`:c.contact.name,created:now(),duration:state.callStart?Math.floor((Date.now()-state.callStart)/1000):0,mode:c.group?'group':c.mode,direction:c.role};await dbPut('calls',record).catch(()=>{});state.calls.unshift(record);state.activeCall=null;state.callStart=null;$('#callOverlay').classList.add('hidden');renderCalls();renderHome();}
